@@ -288,7 +288,7 @@
     </form>
   </div>
 
-  <input type="file" id="fileInput" accept="audio/mpeg,audio/mp3,.mp3,audio/*" multiple hidden>
+  <input type="file" id="fileInput" accept="audio/mpeg,audio/mp3,.mp3,audio/mp4,audio/x-m4a,.m4a,audio/aac,.aac,audio/*" multiple hidden>
   <div id="toast"></div>
 
 <script>
@@ -329,7 +329,11 @@
   // v2: folders 스토어 추가. 곡마다 folder 필드로 어느 폴더에 속하는지 기록한다.
   const DB_NAME = 'local-music', STORE = 'tracks', FOLDERS = 'folders';
   const MAX_FOLDERS = 5, DEFAULT_FOLDER = 'default';
-  const TAG_VERSION = 2;    // 태그에서 읽는 항목이 늘면 올린다 (기존 곡을 다시 읽음)
+  const TAG_VERSION = 3;    // 태그에서 읽는 항목이 늘면 올린다 (기존 곡을 다시 읽음). v3: m4a 태그
+  const AUDIO_EXT = /\.(mp3|m4a|aac)$/i;
+  const mimeOf = name => /\.mp3$/i.test(name) ? 'audio/mpeg' : /\.aac$/i.test(name) ? 'audio/aac' : 'audio/mp4';
+  // mp3는 v2에서 이미 다 읽었으니 다시 읽지 않는다
+  const tagVersionFor = t => /\.mp3$/i.test(t.name) ? 2 : TAG_VERSION;
   const dbReady = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, 2);
     req.onupgradeneeded = () => {
@@ -401,7 +405,70 @@
     if (img[0] === 0x47 && img[1] === 0x49) return 'image/gif';
     return /^image\//.test(given) ? given : 'image/jpeg';
   }
+  // mp3는 ID3 태그, m4a는 MP4 아톰(moov > udta > meta > ilst)에 곡 정보가 있다
   async function readTags(blob) {
+    try {
+      const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+      if (String.fromCharCode(...head.subarray(4, 8)) === 'ftyp') return await readMp4Tags(blob);
+    } catch { return {}; }
+    return readId3(blob);
+  }
+
+  // ---------- MP4(m4a) 태그 읽기 ----------
+  const str4 = (b, i) => String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
+  // 파일 맨 위 단계의 아톰을 헤더만 읽으며 훑어서 moov만 통째로 가져온다 (음악 데이터 mdat는 읽지 않음)
+  async function readMp4Tags(blob) {
+    const out = {};
+    let p = 0, moov = null;
+    while (p + 8 <= blob.size) {
+      const h = new Uint8Array(await blob.slice(p, p + 16).arrayBuffer());
+      let size = be32(h, 0), hdr = 8;
+      const type = str4(h, 4);
+      if (size === 1) { size = be32(h, 8) * 4294967296 + be32(h, 12); hdr = 16; }
+      else if (size === 0) size = blob.size - p;
+      if (size < hdr) break;
+      if (type === 'moov') { moov = new Uint8Array(await blob.slice(p + hdr, p + size).arrayBuffer()); break; }
+      p += size;
+    }
+    if (!moov) return out;
+    const ilst = findBox(moov, ['udta', 'meta', 'ilst']) || findBox(moov, ['meta', 'ilst']);
+    if (!ilst) return out;
+    const keys = { '\xa9nam': 'title', '\xa9ART': 'artist', 'aART': 'artist2', '\xa9alb': 'album' };
+    for (const [type, body] of boxes(ilst)) {
+      const data = [...boxes(body)].find(([t]) => t === 'data');
+      if (!data) continue;
+      const d = data[1], kind = be32(d, 0) & 0xffffff, value = d.subarray(8);
+      if (keys[type] && (kind === 1 || kind === 0)) out[keys[type]] = new TextDecoder('utf-8').decode(value).trim();
+      else if (type === 'covr' && value.length > 100) out.art = new Blob([value.slice()], { type: kind === 14 ? 'image/png' : sniffMime(value, 'image/jpeg') });
+    }
+    if (!out.artist && out.artist2) out.artist = out.artist2;
+    delete out.artist2;
+    return out;
+  }
+  function* boxes(b) {
+    let p = 0;
+    while (p + 8 <= b.length) {
+      let size = be32(b, p);
+      if (size === 0) size = b.length - p;
+      if (size < 8 || p + size > b.length) return;
+      yield [str4(b, p + 4), b.subarray(p + 8, p + size)];
+      p += size;
+    }
+  }
+  function findBox(b, path) {
+    let cur = b;
+    for (const name of path) {
+      let body = null;
+      for (const [t, c] of boxes(cur)) if (t === name) { body = c; break; }
+      if (!body) return null;
+      // meta는 앞에 4바이트(버전·플래그)가 붙는 경우가 많다 (QuickTime식은 없음)
+      if (name === 'meta' && body.length >= 8 && str4(body, 4) !== 'hdlr') body = body.subarray(4);
+      cur = body;
+    }
+    return cur;
+  }
+
+  async function readId3(blob) {
     const out = {};
     try {
       const head = new Uint8Array(await blob.slice(0, 10).arrayBuffer());
@@ -719,7 +786,7 @@
   // ---------- 파일 추가 / 삭제 ----------
   $('addBtn').onclick = () => $('fileInput').click();
   $('fileInput').onchange = async e => {
-    const files = [...e.target.files].filter(f => /\.mp3$/i.test(f.name) || f.type.startsWith('audio/'));
+    const files = [...e.target.files].filter(f => AUDIO_EXT.test(f.name) || f.type.startsWith('audio/'));
     e.target.value = '';
     if (!files.length) return;
     const fid = viewFolder;
@@ -729,7 +796,8 @@
       toast(`추가 중… ${i + 1}/${files.length}`, true);
       if (existing.has(f.name + '|' + f.size)) continue;
       // File을 그대로 넣으면 원본 경로를 참조할 수 있어 Blob으로 복사해 저장
-      const blob = new Blob([await f.arrayBuffer()], { type: f.type || 'audio/mpeg' });
+      // 아이폰은 m4a의 type을 비워 줄 때가 있어 확장자로 정한다
+      const blob = new Blob([await f.arrayBuffer()], { type: f.type || mimeOf(f.name) });
       const tags = await readTags(blob);
       await dbPut({ id: crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random(), name: f.name, blob, ...tags, tagv: TAG_VERSION, folder: fid });
       added++;
@@ -787,7 +855,7 @@
 
   // 이전 버전에서 추가한 곡은 태그를 한 번 다시 읽어 저장해 둔다 (v2: 앨범명 추가)
   async function backfillTags() {
-    const todo = tracks.filter(t => (t.tagv || 0) < TAG_VERSION);
+    const todo = tracks.filter(t => (t.tagv || 0) < tagVersionFor(t));
     for (const t of todo) {
       Object.assign(t, await readTags(t.blob));
       t.tagv = TAG_VERSION;
@@ -883,7 +951,7 @@
     const items = folderTracks(viewFolder);
     if (!items.length) {
       list.innerHTML = '<li class="empty" style="display:block"><b>이 폴더에 곡이 없습니다</b><br>' +
-        '오른쪽 위 <b>＋</b>를 눌러 파일 앱에서 mp3 폴더를 열고<br><b>선택 → 모두 선택 → 열기</b>를 누르세요.<br><br>' +
+        '오른쪽 위 <b>＋</b>를 눌러 파일 앱에서 음악(mp3·m4a) 폴더를 열고<br><b>선택 → 모두 선택 → 열기</b>를 누르세요.<br><br>' +
         '파일은 인터넷에 올라가지 않고<br>이 기기 안에만 저장됩니다.</li>';
       $('count').textContent = '0곡';
       return;
